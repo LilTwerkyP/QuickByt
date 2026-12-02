@@ -71,6 +71,14 @@
             color: #f1f5f9;
         }
 
+        /* Layout fix: body is flex-col and these children use mx-auto, which stops
+           them stretching; without an explicit width they size to their content
+           (the nowrap category tabs) and overflow the phone screen. */
+        body > main,
+        body > div.max-w-7xl {
+            width: 100%;
+        }
+
         /* Custom Scrollbar */
         ::-webkit-scrollbar {
             width: 6px;
