@@ -202,15 +202,15 @@
         }
 
         .menu-card-image {
-            display: flex;
-            align-items: center;
-            justify-content: center;
+            position: relative;
+            display: block;
             width: 100%;
             max-width: 100%;
             height: auto;
             min-height: 0;
-            aspect-ratio: auto;
+            overflow: hidden;
             background: #050914;
+            line-height: 0;
         }
 
         .menu-card-image img {
@@ -218,7 +218,8 @@
             width: 100%;
             max-width: 100%;
             height: auto;
-            max-height: 320px;
+            max-height: none;
+            margin: 0 auto;
             object-fit: contain;
             object-position: center;
         }
@@ -293,19 +294,20 @@
             }
 
             .menu-card-image {
+                display: block;
                 width: 100%;
                 max-width: 100%;
                 height: auto;
                 max-height: none;
-                aspect-ratio: auto;
                 overflow: hidden;
             }
 
             .menu-card-image img {
+                display: block;
                 width: 100%;
                 max-width: 100%;
                 height: auto;
-                max-height: 260px;
+                max-height: none;
                 object-fit: contain;
             }
 
@@ -1269,6 +1271,20 @@
         function saveMenuState() { /* Inventory is saved through the protected backend API. */ }
         function saveOrdersState() { /* Orders are saved through the backend API. */ }
 
+        // Local fallback artwork: avoids blank cards when a menu item has no photo
+        // or a remote image host is unavailable inside Android WebView.
+        function quickBytFallbackImage(label) {
+            const safeLabel = escapeHTML(String(label || 'Quick Byt menu item').slice(0, 42));
+            const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
+                <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#172033"/><stop offset="1" stop-color="#090d16"/></linearGradient></defs>
+                <rect width="800" height="600" fill="url(#g)"/>
+                <circle cx="400" cy="245" r="112" fill="#202c42" stroke="#334155" stroke-width="8"/>
+                <path d="M330 260c20-58 120-58 140 0M350 305c35 28 65 28 100 0" fill="none" stroke="#facc15" stroke-width="15" stroke-linecap="round"/>
+                <text x="400" y="455" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="middle">${safeLabel}</text>
+            </svg>`;
+            return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+        }
+
         // MENU RENDER & FILTERS
         function renderMenu() {
             const grid = document.getElementById('menuGrid');
@@ -1301,7 +1317,7 @@
                         
                         <!-- Top Image Banner -->
                         <div class="menu-card-image relative w-full overflow-hidden bg-slate-950">
-                            <img src="${getQuickBytImage(item)}" alt="${escapeHTML(item.name)}" class="w-full h-full object-contain transition duration-300" onerror="this.src='https://placehold.co/400x300/1e293b/facc15?text=${encodeURIComponent(item.name)}'">
+                            <img src="${getQuickBytImage(item) || quickBytFallbackImage(item.name)}" alt="${escapeHTML(item.name)}" class="w-full h-auto object-contain transition duration-300" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${quickBytFallbackImage(item.name)}'">
                             
                             <!-- Diet Badge -->
                             <div class="absolute top-3 left-3 bg-slate-950/80 backdrop-blur-md px-2.5 py-1 rounded-full border border-slate-700/80 flex items-center space-x-1.5 shadow">
