@@ -107,6 +107,7 @@ ensureColumn('menu', 'options_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('orders', 'scheduled_slot_label', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('orders', 'scheduled_date', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('orders', 'access_token_hash', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('orders', 'customer_email', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('order_items', 'option_text', "TEXT NOT NULL DEFAULT ''");
 
 // Insert/update menu descriptions and prices while preserving each item's saved stock state.
@@ -129,6 +130,86 @@ const sessions = new Map();
 const loginAttempts = new Map();
 const allowedOrigins = (process.env.QUICKBYT_ALLOWED_ORIGIN || 'http://localhost:5500,http://127.0.0.1:5500')
   .split(',').map(s => s.trim()).filter(Boolean);
+
+// ---- Customer email login (6-digit code sent to the customer's college email) ----
+// Customer sessions are signed tokens, so they survive server restarts as long as
+// QUICKBYT_AUTH_SECRET stays the same. Pending codes are kept in memory only.
+const authSecretSetting = String(process.env.QUICKBYT_AUTH_SECRET || '').trim();
+const AUTH_SECRET = authSecretSetting || crypto.randomBytes(32).toString('hex');
+if (!authSecretSetting) console.warn('QUICKBYT_AUTH_SECRET is not set: customer logins will be reset whenever the server restarts.');
+const CUSTOMER_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_RESEND_MS = 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const allowedEmailDomains = (process.env.QUICKBYT_ALLOWED_EMAIL_DOMAINS || 'iiitnr.edu.in')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const otpStore = new Map();
+const otpSendByEmail = new Map();
+const otpSendByIp = new Map();
+const otpVerifyByIp = new Map();
+const mailConfigured = Boolean(process.env.BREVO_API_KEY && process.env.QUICKBYT_MAIL_FROM);
+const devLogCodes = process.env.QUICKBYT_DEV_LOG_CODES === '1';
+
+function normalizeEmail(value) { return String(value || '').trim().toLowerCase(); }
+function validEmail(email) { return email.length <= 254 && /^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(email); }
+function emailAllowed(email) { return allowedEmailDomains.includes('*') || allowedEmailDomains.includes(String(email).split('@')[1]); }
+function rateLimited(map, key, max, windowMs) {
+  const now = Date.now();
+  const recent = (map.get(key) || []).filter(t => now - t < windowMs);
+  if (recent.length >= max) { map.set(key, recent); return true; }
+  recent.push(now); map.set(key, recent); return false;
+}
+function signCustomerToken(email) {
+  const payload = Buffer.from(JSON.stringify({ e: email, x: Date.now() + CUSTOMER_SESSION_TTL_MS })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+function verifyCustomerToken(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(parts[0]).digest('base64url');
+  if (!constantTimeEqual(parts[1], expected)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!data || typeof data.e !== 'string' || !Number.isFinite(data.x) || data.x <= Date.now()) return null;
+    return { email: data.e, expires: data.x };
+  } catch { return null; }
+}
+function getCustomerSession(req) {
+  const match = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  const session = match ? verifyCustomerToken(match[1]) : null;
+  return session && emailAllowed(session.email) ? session : null;
+}
+async function sendLoginCodeEmail(to, code) {
+  if (!mailConfigured) {
+    if (devLogCodes) { console.log(`[DEV ONLY] Login code for ${to}: ${code}`); return; }
+    throw Object.assign(new Error('Email sending is not set up on the server yet. Ask the canteen to configure it.'), { status: 503 });
+  }
+  const senderName = process.env.QUICKBYT_MAIL_FROM_NAME || 'Quick Byt';
+  let response;
+  try {
+    response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: { 'api-key': process.env.BREVO_API_KEY, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        sender: { name: senderName, email: process.env.QUICKBYT_MAIL_FROM },
+        to: [{ email: to }],
+        subject: `Your Quick Byt login code: ${code}`,
+        textContent: `Your Quick Byt login code is ${code}. It expires in 10 minutes. If you did not request it, ignore this email.`,
+        htmlContent: `<p>Your Quick Byt login code is:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>It expires in 10 minutes. If you did not request it, ignore this email.</p>`
+      }),
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch (error) {
+    console.error('Email service unreachable:', error.message);
+    throw Object.assign(new Error('Could not reach the email service. Try again shortly.'), { status: 502 });
+  }
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    console.error('Email service rejected the message:', response.status, detail.slice(0, 300));
+    throw Object.assign(new Error('Could not send the login email. Try again shortly.'), { status: 502 });
+  }
+}
 
 function constantTimeEqual(a, b) {
   const aa = Buffer.from(String(a)); const bb = Buffer.from(String(b));
@@ -192,12 +273,12 @@ function menuJson() {
 }
 function safeJsonArray(raw) { try { const parsed = JSON.parse(raw || '[]'); return Array.isArray(parsed) ? parsed : []; } catch { return []; } }
 function orderJson(id) {
-  const r = db.prepare(`SELECT id,customer_name,phone,note,order_type,scheduled_slot,scheduled_slot_label,scheduled_date,
+  const r = db.prepare(`SELECT id,customer_name,customer_email,phone,note,order_type,scheduled_slot,scheduled_slot_label,scheduled_date,
     payment_method,payment_status,status,total,created_at,utr FROM orders WHERE id=?`).get(id);
   if (!r) return null;
   const items = db.prepare('SELECT item_name,unit_price,quantity,option_text FROM order_items WHERE order_id=? ORDER BY id').all(id)
     .map(it => ({ name: it.item_name, price: it.unit_price, qty: it.quantity, option: it.option_text || '' }));
-  return { id: orderId(r.id), customerName: r.customer_name, phone: r.phone, note: r.note, orderType: r.order_type,
+  return { id: orderId(r.id), customerName: r.customer_name, customerEmail: r.customer_email || '', phone: r.phone, note: r.note, orderType: r.order_type,
     scheduledSlot: r.scheduled_slot_label || r.scheduled_slot || '', scheduledSlotKey: r.scheduled_slot,
     scheduledDate: r.scheduled_date, paymentMethod: r.payment_method, paymentStatus: r.payment_status,
     status: r.status, subtotal: r.total, time: r.created_at, utr: r.utr || '', items };
@@ -278,8 +359,43 @@ async function routeApi(req, res, url) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) { errorJson(res, 400, 'JSON body must be an object'); return; }
   }
 
-  if (method === 'GET' && pathname === '/api/health') { const count = Number(db.prepare('SELECT COUNT(*) AS count FROM menu').get().count); sendJson(res, 200, { status: 'ok', service: 'Quick Byt Node.js API', menuCount: count, managerPinConfigured: Boolean(managerPin) }, headers); return; }
+  if (method === 'GET' && pathname === '/api/health') { const count = Number(db.prepare('SELECT COUNT(*) AS count FROM menu').get().count); sendJson(res, 200, { status: 'ok', service: 'Quick Byt Node.js API', menuCount: count, managerPinConfigured: Boolean(managerPin), emailLoginReady: mailConfigured || devLogCodes, allowedEmailDomains }, headers); return; }
   if (method === 'GET' && pathname === '/api/menu') { sendJson(res, 200, menuJson(), headers); return; }
+
+  if (method === 'POST' && pathname === '/api/auth/request-code') {
+    const email = normalizeEmail(body.email);
+    if (!validEmail(email)) { errorJson(res, 400, 'Enter a valid email address.'); return; }
+    if (!emailAllowed(email)) { errorJson(res, 403, `Only ${allowedEmailDomains.map(d => '@' + d).join(' or ')} email addresses can place orders.`); return; }
+    const ip = clientIp(req);
+    const previous = otpStore.get(email);
+    if (previous && Date.now() - previous.lastSent < OTP_RESEND_MS) { errorJson(res, 429, 'Please wait a minute before asking for another code.'); return; }
+    if (rateLimited(otpSendByIp, ip, 15, 60 * 60 * 1000) || rateLimited(otpSendByEmail, email, 5, 60 * 60 * 1000)) {
+      errorJson(res, 429, 'Too many code requests. Try again in an hour.'); return;
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    try { await sendLoginCodeEmail(email, code); }
+    catch (e) { errorJson(res, e.status || 502, e.message || 'Could not send the login email.'); return; }
+    otpStore.set(email, { hash: hashToken(`${email}:${code}`), expires: Date.now() + OTP_TTL_MS, attempts: 0, lastSent: Date.now() });
+    sendJson(res, 200, { status: 'sent', expiresInSeconds: OTP_TTL_MS / 1000, resendAfterSeconds: OTP_RESEND_MS / 1000 }, headers); return;
+  }
+  if (method === 'POST' && pathname === '/api/auth/verify') {
+    const email = normalizeEmail(body.email);
+    const code = String(body.code || '').trim();
+    if (rateLimited(otpVerifyByIp, clientIp(req), 40, 10 * 60 * 1000)) { errorJson(res, 429, 'Too many attempts. Try again in a few minutes.'); return; }
+    if (!/^\d{6}$/.test(code)) { errorJson(res, 400, 'Enter the 6-digit code from your email.'); return; }
+    const entry = otpStore.get(email);
+    if (!entry || entry.expires <= Date.now()) { otpStore.delete(email); errorJson(res, 400, 'That code has expired or was never requested. Ask for a new one.'); return; }
+    if (entry.attempts >= OTP_MAX_ATTEMPTS) { otpStore.delete(email); errorJson(res, 429, 'Too many wrong codes. Ask for a new one.'); return; }
+    entry.attempts++;
+    if (!constantTimeEqual(entry.hash, hashToken(`${email}:${code}`))) { errorJson(res, 401, 'Incorrect code. Check the latest email and try again.'); return; }
+    otpStore.delete(email);
+    sendJson(res, 200, { token: signCustomerToken(email), email, expiresInSeconds: CUSTOMER_SESSION_TTL_MS / 1000 }, headers); return;
+  }
+  if (method === 'GET' && pathname === '/api/auth/me') {
+    const session = getCustomerSession(req);
+    if (!session) { errorJson(res, 401, 'Not logged in or the session expired.'); return; }
+    sendJson(res, 200, { email: session.email }, headers); return;
+  }
 
   if (method === 'POST' && pathname === '/api/manager/login') {
     const ip = clientIp(req);
@@ -293,6 +409,8 @@ async function routeApi(req, res, url) {
   }
 
   if (method === 'POST' && pathname === '/api/orders') {
+    const customerSession = getCustomerSession(req);
+    if (!customerSession) { errorJson(res, 401, 'Please log in with your college email before placing an order.'); return; }
     const { customerName: name, phone, note = '', orderType: type, scheduledSlot: slot = '',
       scheduledSlotLabel: slotLabel = '', scheduledDate = '', paymentMethod: payment, utr = '', items } = body;
     if (typeof name !== 'string' || !name.trim() || name.length > 120 || !validPhone(phone) ||
@@ -332,9 +450,9 @@ async function routeApi(req, res, url) {
         preparedItems.push({ id: row.id, name: row.name, price: row.price, quantity: item.quantity, option });
       }
       const paymentStatus = payment === 'UPI' ? 'Pending Verification' : 'Cash Due';
-      const insert = db.prepare(`INSERT INTO orders(customer_name,phone,note,order_type,scheduled_slot,scheduled_slot_label,scheduled_date,payment_method,utr,payment_status,status,total,access_token_hash)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-      const result = insert.run(name.trim(), phone, note, type, slot, slotLabel, type === 'preplan' ? scheduledDate : '', payment, payment === 'UPI' ? utr : '', paymentStatus, 'Order Placed', total, accessHash);
+      const insert = db.prepare(`INSERT INTO orders(customer_name,phone,note,order_type,scheduled_slot,scheduled_slot_label,scheduled_date,payment_method,utr,payment_status,status,total,access_token_hash,customer_email)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      const result = insert.run(name.trim(), phone, note, type, slot, slotLabel, type === 'preplan' ? scheduledDate : '', payment, payment === 'UPI' ? utr : '', paymentStatus, 'Order Placed', total, accessHash, customerSession.email);
       const newId = Number(result.lastInsertRowid);
       const addLine = db.prepare('INSERT INTO order_items(order_id,menu_id,item_name,quantity,unit_price,option_text) VALUES(?,?,?,?,?,?)');
       for (const it of preparedItems) addLine.run(newId, it.id, it.name, it.quantity, it.price, it.option);
